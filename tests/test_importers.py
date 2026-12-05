@@ -118,6 +118,39 @@ def test_extra_csv_fields_fail_instead_of_leaking_an_internal_error():
     assert "line" in message
 
 
+@pytest.mark.parametrize("blank_before_tail", (False, True))
+def test_semicolon_csv_counts_physical_lines_in_quoted_records(blank_before_tail):
+    prompt = 'One line; then\r\n"another; quoted"'
+    rows = [
+        ["item_id", "system", "score", "prompt"],
+        ["a", "baseline", "1", prompt],
+        ["a", "candidate", "0", prompt],
+        ["b", "baseline", "0", "Two"],
+        ["b", "candidate", "1", "Two"],
+    ]
+
+    def export(tail):
+        stream = io.StringIO(newline="")
+        writer = csv.writer(stream, delimiter=";", lineterminator="\r\n")
+        writer.writerows(rows)
+        if blank_before_tail:
+            writer.writerow([])
+        writer.writerow(tail)
+        return stream.getvalue()
+
+    matrix, fmt = load_text(export(["c", "candidate", "1", "Final"]))
+    assert fmt == "csv"
+    assert matrix.items["a"].text == prompt
+    assert len(matrix.items) == 3
+
+    broken = export(["c", "candidate", "1", "Final\r\nline", "extra"])
+    with pytest.raises(ImportError_) as caught:
+        parse_text(broken)
+    start = 8 + blank_before_tail
+    location = f"CSV row on lines {start}-{start + 1}"
+    assert f"{location} has 1 extra field" in str(caught.value)
+
+
 @pytest.mark.parametrize(
     "text,duplicate",
     (

@@ -19,6 +19,7 @@ import io
 import json
 import os
 import pathlib
+from itertools import zip_longest
 
 from .matrix import NATIVE_SCHEMA, ConflictingItem, InvalidScore, Item, Matrix
 
@@ -221,7 +222,7 @@ def detect_format(text: str) -> str:
     if _looks_like_jsonl(text):
         return _jsonl_kind(text)
 
-    if _looks_like_csv(text):
+    if _detect_csv_delimiter(text) is not None:
         return "csv"
     return "unknown"
 
@@ -264,8 +265,8 @@ def _looks_like_jsonl(text: str) -> bool:
     return True
 
 
-def _looks_like_csv(text: str) -> bool:
-    """A header and at least one row, split the same way by the same character.
+def _detect_csv_delimiter(text: str) -> str | None:
+    """Find a delimiter that splits a header and rows the same way.
 
     A single line of prose containing a comma is not a CSV, and calling it one
     produces "found no eval items in it" instead of "I do not recognise this",
@@ -287,8 +288,8 @@ def _looks_like_csv(text: str) -> bool:
             continue
         width = len(rows[0])
         if all(len(row) == width for row in rows[1:]):
-            return True
-    return False
+            return delimiter
+    return None
 
 
 def load(
@@ -894,6 +895,12 @@ def _read_openai_evals(text: str) -> Matrix:
     return matrix
 
 
+def _csv_line_span(start: int, end: int) -> str:
+    if start == end:
+        return f"near line {end}"
+    return f"on lines {start}-{end}"
+
+
 def _read_csv(text: str) -> Matrix:
     """A CSV in either shape.
 
@@ -903,10 +910,23 @@ def _read_csv(text: str) -> Matrix:
     sample = text[:4096]
     try:
         dialect = csv.Sniffer().sniff(sample, delimiters=",;\t|")
+        delimiter = dialect.delimiter
     except csv.Error:
         dialect = csv.excel
-    reader = csv.DictReader(io.StringIO(text), dialect=dialect, strict=True)
-    fieldnames = reader.fieldnames or []
+        delimiter = _detect_csv_delimiter(text) or dialect.delimiter
+    # Sniffer can miss doubled quotes when the quoted field spans lines.
+    reader = csv.reader(
+        io.StringIO(text),
+        dialect=dialect,
+        delimiter=delimiter,
+        doublequote=dialect.doublequote or dialect.quotechar == '"',
+        strict=True,
+    )
+    try:
+        fieldnames = next(reader, [])
+    except csv.Error as exc:
+        span = _csv_line_span(1, reader.line_num)
+        raise ImportError_(f"CSV syntax error {span}: {exc}") from exc
     seen_headers: set[str] = set()
     duplicate_headers: list[str] = []
     for name in fieldnames:
@@ -922,24 +942,28 @@ def _read_csv(text: str) -> Matrix:
             f"duplicate CSV header name: {displayed}; each column name must be unique"
         )
     rows: list[dict] = []
-    row_lines: list[int] = []
+    locations: list[str] = []
     try:
-        for row in reader:
-            extras = row.get(None)
-            if extras is not None:
-                count = len(extras)
+        while True:
+            start = reader.line_num + 1
+            fields = next(reader, None)
+            if fields is None:
+                break
+            end = reader.line_num
+            count = len(fields) - len(fieldnames)
+            if count > 0:
+                span = _csv_line_span(start, end)
                 suffix = "" if count == 1 else "s"
-                raise ImportError_(
-                    f"CSV row near line {reader.line_num} has {count} extra "
-                    f"field{suffix}"
-                )
-            if any((value or "").strip() for value in row.values()):
-                rows.append(row)
-                row_lines.append(reader.line_num)
+                raise ImportError_(f"CSV row {span} has {count} extra field{suffix}")
+            if any(value.strip() for value in fields):
+                rows.append(dict(zip_longest(fieldnames, fields)))
+                if start == end:
+                    locations.append(f"CSV row ending near line {end}")
+                else:
+                    locations.append(f"CSV row {_csv_line_span(start, end)}")
     except csv.Error as exc:
-        raise ImportError_(
-            f"CSV syntax error near line {reader.line_num}: {exc}"
-        ) from exc
+        span = _csv_line_span(start, reader.line_num)
+        raise ImportError_(f"CSV syntax error {span}: {exc}") from exc
     if not rows:
         return Matrix()
 
@@ -947,7 +971,6 @@ def _read_csv(text: str) -> Matrix:
     has_system = _first(dict.fromkeys(headers), SYSTEM_KEYS) is not None
     has_score = _first(dict.fromkeys(headers), SCORE_KEYS) is not None
     if has_system and has_score:
-        locations = [f"CSV row ending near line {line}" for line in row_lines]
         return _from_records(rows, locations)
 
     # Wide: the first identifying column names the item, and every remaining
@@ -957,11 +980,11 @@ def _read_csv(text: str) -> Matrix:
     text_key = _first(dict.fromkeys(headers), TEXT_KEYS)
 
     matrix = Matrix()
-    for row, line in zip(rows, row_lines):
+    for row, location in zip(rows, locations):
         item_id = _required_identifier(
             (id_column, row.get(id_column)),
             "item",
-            f"CSV row ending near line {line}",
+            location,
         )
         matrix.add_item(
             Item(
@@ -973,8 +996,7 @@ def _read_csv(text: str) -> Matrix:
             if not column or not column.strip():
                 if _as_score(value) is not None:
                     raise ImportError_(
-                        f"CSV row ending near line {line} has a blank system "
-                        "identifier above a score"
+                        f"{location} has a blank system identifier above a score"
                     )
                 continue
             if column == id_column:
