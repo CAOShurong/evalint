@@ -459,12 +459,13 @@ Ranking
 ## Command line
 
 ```text
-usage: evalint [-h] [--format {auto,csv,jsonl,matrix,promptfoo,openai-evals}]
+usage: evalint [-h] [--demo]
+               [--format {auto,csv,jsonl,matrix,promptfoo,openai-evals}]
                [--promptfoo-metric NAME] [--similarity N] [--no-duplicates]
                [--no-reduce] [--fail-under N] [--save-reduced FILE]
                [--save-reduced-format {lines,jsonl}] [--json]
                [--color {auto,always,never}] [--ascii] [--version]
-               FILE [FILE ...]
+               [FILE ...]
 
 Audit an LLM eval set. Reports what it can actually measure, which items are dead weight, which look broken, and how many you could drop without changing the answer.
 
@@ -474,6 +475,7 @@ positional arguments:
 
 options:
   -h, --help            show this help message and exit
+  --demo                audit the bundled example set (no input file required)
   --format {auto,csv,jsonl,matrix,promptfoo,openai-evals}
                         input shape (default: detected from the file)
   --promptfoo-metric NAME
